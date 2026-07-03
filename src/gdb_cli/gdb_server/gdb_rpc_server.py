@@ -82,7 +82,11 @@ class GDBRPCServer:
         """注册内置命令处理器"""
         # 动态加载 handlers 模块（避免相对导入问题）
         import importlib.util
-        server_dir = os.environ.get("GDB_CLI_SERVER_DIR", str(Path(__file__).parent))
+        # GDB `source` doesn't set __file__; keep the fallback lazy so we don't
+        # trip NameError when GDB_CLI_SERVER_DIR is set (which is the normal path).
+        server_dir = os.environ.get("GDB_CLI_SERVER_DIR")
+        if server_dir is None:
+            server_dir = str(Path(__file__).parent)
         handlers_path = Path(server_dir) / "handlers.py"
         spec = importlib.util.spec_from_file_location("handlers", handlers_path)
         if spec is None or spec.loader is None:

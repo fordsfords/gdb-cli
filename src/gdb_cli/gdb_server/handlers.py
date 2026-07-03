@@ -21,7 +21,12 @@ except ImportError:
 # 动态加载 value_formatter（避免相对导入问题）
 import importlib.util
 
-_server_dir = os.environ.get("GDB_CLI_SERVER_DIR", str(Path(__file__).parent))
+# NOTE: GDB `source` runs .py files without setting __file__, so a naive
+# `os.environ.get("...", Path(__file__).parent)` would raise NameError even
+# when the env var IS set, because Python evaluates default args eagerly.
+_server_dir = os.environ.get("GDB_CLI_SERVER_DIR")
+if _server_dir is None:
+    _server_dir = str(Path(__file__).parent)
 _value_formatter_path = Path(_server_dir) / "value_formatter.py"
 _spec = importlib.util.spec_from_file_location("value_formatter", _value_formatter_path)
 if _spec is None or _spec.loader is None:
