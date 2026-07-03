@@ -104,20 +104,20 @@ def launch_core(
 
     # sysroot / solib-prefix
     if sysroot:
-        gdb_commands.append(f"set sysroot {_escape_gdb_arg(sysroot)}")
+        gdb_commands.append(f"set sysroot {_gdb_filename_arg(sysroot)}")
     if solib_prefix:
-        gdb_commands.append(f"set solib-absolute-prefix {_escape_gdb_arg(solib_prefix)}")
+        gdb_commands.append(f"set solib-absolute-prefix {_gdb_filename_arg(solib_prefix)}")
 
     # 源码目录
     if source_dir:
-        gdb_commands.append(f"directory {_escape_gdb_arg(source_dir)}")
+        gdb_commands.append(f"directory {_gdb_filename_arg(source_dir)}")
 
     # 启动 RPC Server
     gdb_commands.extend(_build_server_commands(session))
 
     # 加载 binary 和 core。Server 先启动，这样 load 可以异步返回。
-    gdb_commands.append(f"file {_escape_gdb_arg(binary)}")
-    gdb_commands.append(f"core-file {_escape_gdb_arg(core)}")
+    gdb_commands.append(f"file {_gdb_filename_arg(binary)}")
+    gdb_commands.append(f"core-file {_gdb_filename_arg(core)}")
     gdb_commands.append("python _gdb_rpc_server.set_ready()")
 
     # 构建 GDB 参数
@@ -192,7 +192,7 @@ def launch_attach(
 
     # 加载 binary (可选)
     if binary:
-        gdb_commands.append(f"file {_escape_gdb_arg(binary)}")
+        gdb_commands.append(f"file {_gdb_filename_arg(binary)}")
 
     # Attach
     gdb_commands.append(f"attach {pid}")
@@ -269,10 +269,10 @@ def launch_target(
 
     # 加载 binary (可选)
     if binary:
-        gdb_commands.append(f"file {_escape_gdb_arg(binary)}")
+        gdb_commands.append(f"file {_gdb_filename_arg(binary)}")
 
     # Target
-    gdb_commands.append(f"target extended-remote {_escape_gdb_arg(remote)}")
+    gdb_commands.append(f"target extended-remote {_gdb_filename_arg(remote)}")
 
     # scheduler-locking
     if scheduler_locking:
@@ -307,22 +307,20 @@ def _build_server_commands(session: SessionMeta) -> List[str]:
         "started_at": session.started_at,
     }
 
-    # 序列化 session 元数据
-    meta_json = json.dumps(session_meta)
-
-    # 需要转义 JSON 中的引号
-    meta_escaped = meta_json.replace('"', '\\"')
+    sock = _python_str_literal(str(session.sock_path))
+    server_dir = _python_str_literal(str(GDB_SERVER_SCRIPT.parent))
+    meta_json_literal = _python_str_literal(json.dumps(session_meta))
 
     return [
-        # 设置环境变量
-        f"python import os; os.environ['GDB_CLI_SOCK_PATH'] = {_escape_gdb_arg(str(session.sock_path))}",
-        f"python os.environ['GDB_CLI_SESSION_META'] = \"{meta_escaped}\"",
+        # Set env vars via python literals (repr handles any special characters).
+        f"python import os; os.environ['GDB_CLI_SOCK_PATH'] = {sock}",
+        f"python os.environ['GDB_CLI_SESSION_META'] = {meta_json_literal}",
         f"python os.environ['GDB_CLI_HEARTBEAT'] = '{session.heartbeat_timeout}'",
-        f"python os.environ['GDB_CLI_SERVER_DIR'] = {_escape_gdb_arg(str(GDB_SERVER_SCRIPT.parent))}",
-        # 加载 Server 脚本 (source 会将定义加载到全局命名空间)
-        f"source {_escape_gdb_arg(str(GDB_SERVER_SCRIPT))}",
-        # 启动 Server (直接调用全局命名空间中的 start_server)
-        f"python start_server({_escape_gdb_arg(str(session.sock_path))}, {session_meta}, {session.heartbeat_timeout})",
+        f"python os.environ['GDB_CLI_SERVER_DIR'] = {server_dir}",
+        # `source` is a GDB command — filename is passed literally, no quoting.
+        f"source {_gdb_filename_arg(str(GDB_SERVER_SCRIPT))}",
+        # start_server is Python, so `repr(session_meta)` gives a valid dict literal.
+        f"python start_server({sock}, {session_meta!r}, {session.heartbeat_timeout})",
     ]
 
 
@@ -335,10 +333,33 @@ def _cleanup_fifo_if_exists(fifo_path):
             pass
 
 
-def _escape_gdb_arg(arg: str) -> str:
-    """将参数转义为 GDB 安全的单引号字符串"""
-    escaped = arg.replace("\\", "\\\\").replace("'", "\\'")
-    return f"'{escaped}'"
+def _gdb_filename_arg(path: str) -> str:
+    """Format a path for GDB filename/target commands (`file`, `core-file`,
+    `source`, `directory`, `set sysroot`, `set solib-absolute-prefix`,
+    `target extended-remote`).
+
+    These commands treat the entire rest-of-line as one literal argument and
+    do NOT strip shell-style quotes. Wrapping in `'...'` makes the quote
+    characters part of the filename — GDB then reports "No such file or
+    directory" for a path that exists on disk.
+
+    Paths reach this function via the CLI from the user's own shell, which has
+    already resolved any quoting; there is no additional attacker surface here
+    (the process is not exposed to the network). We reject characters that
+    would break out of a single `-ex` command line: NUL and newline.
+    """
+    if "\x00" in path or "\n" in path:
+        raise GDBLauncherError(
+            f"Path contains illegal control character: {path!r}"
+        )
+    return path
+
+
+def _python_str_literal(s: str) -> str:
+    """Format a string as a Python literal for embedding in a `python ...`
+    -ex command. `repr()` produces properly-escaped Python source that the
+    embedded interpreter can evaluate."""
+    return repr(s)
 
 
 def _start_gdb_process(
