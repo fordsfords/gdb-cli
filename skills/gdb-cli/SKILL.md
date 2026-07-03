@@ -12,6 +12,15 @@ description: |
   Requires: gdb-cli (pip install gdb-cli) and GDB 9.0+ with Python support.
 ---
 
+<!--
+Local modifications (not upstream): personal edits to install
+instructions (pipx on PEP 668 systems), live-attach safety warning,
+locals-cmd → locals fix, memory address docs, source-remap advice, and
+an explicit session-cleanup step. Tracked on the `fordsfords_mods`
+branch of https://github.com/fordsfords/gdb-cli — diff against upstream
+if you're syncing new changes from Cerdore.
+-->
+
 # GDB Debug Skill
 
 You are an expert debugger. Your job is to help users debug C/C++ programs by combining **source code analysis** with **runtime state inspection** using gdb-cli.
@@ -36,11 +45,21 @@ which gdb-cli || echo "Install: pip install gdb-cli"
 gdb -nx -q -batch -ex "python print('OK')"
 ```
 
-If gdb-cli is not installed, guide the user: `pip install git+https://github.com/Cerdore/gdb-cli.git`
+If gdb-cli is not installed, guide the user. On Ubuntu/Debian and other distros that enforce PEP 668 (externally-managed environments), `pip install` outside a venv is rejected — prefer `pipx`:
+
+```bash
+pipx install gdb-cli
+# or, from source:
+pipx install git+https://github.com/Cerdore/gdb-cli.git
+```
+
+On systems without PEP 668 enforcement, `pip install gdb-cli` also works.
 
 ## Workflow
 
 ### Step 1: Initialize Debug Session
+
+> **Live-process safety.** `attach` and `target` sessions enable `scheduler-locking` by default, which **freezes the target process** while any command runs. In production this is effectively a service interruption. Confirm with the user before attaching to a live process, and prefer core-dump analysis when a dump is available. Attach sessions default to `readonly` — commands that modify memory or call functions require explicit `--allow-write` / `--allow-call` at session start and are irreversible on the target.
 
 **For debugging a binary file through a target running on a remote host and port**
 ```bash
@@ -76,7 +95,7 @@ SESSION="<session_id>"
 # List all threads
 gdb-cli threads -s $SESSION
 
-# Get backtrace (with local variables)
+# Get backtrace (add --full to include local variables per frame)
 gdb-cli bt -s $SESSION --full
 
 # Get registers
@@ -88,7 +107,7 @@ gdb-cli registers -s $SESSION
 For each frame in the backtrace:
 1. **Extract frame info**: `{file}:{line} in {function}`
 2. **Read source context**: Use `Read` tool to get ±20 lines around the crash point
-3. **Get local variables**: `gdb-cli locals-cmd -s $SESSION --frame <N>`
+3. **Get local variables**: `gdb-cli locals -s $SESSION --frame <N> [--thread <T>]` (frame numbering matches the `bt` output; `--thread` defaults to the current thread — pass it explicitly when inspecting a different one). If you already ran `bt --full`, the locals are inline in that output and you can skip this call.
 4. **Analyze**: Correlate code logic with variable values
 
 **Example correlation:**
@@ -115,7 +134,9 @@ gdb-cli eval-cmd -s $SESSION "variable_name"
 gdb-cli eval-cmd -s $SESSION "ptr->field"
 gdb-cli ptype -s $SESSION "struct_name"
 
-# Memory inspection
+# Memory inspection.
+# The address argument accepts either a raw hex literal ("0x7fffffffe000")
+# or a GDB expression that evaluates to an address ("&variable", "buf+16").
 gdb-cli memory -s $SESSION "0x7fffffffe000" --size 64
 
 # Disassembly
@@ -128,7 +149,17 @@ gdb-cli thread-apply -s $SESSION bt --all
 gdb-cli sharedlibs -s $SESSION
 ```
 
-### Step 5: Generate Analysis Report
+### Step 5: Clean Up the Session
+
+Each debug session spawns a persistent GDB process. It will linger holding the core file (or attached to the target) until the heartbeat timeout expires (default 10 minutes) or the session is explicitly stopped. When you're done, stop it:
+
+```bash
+gdb-cli stop -s $SESSION
+```
+
+For attach/target sessions in particular, leaving the session running keeps the target frozen (see Step 1 safety note). If you want to leave the session open for the user to continue with, say so explicitly and remind them of `gdb-cli stop -s $SESSION`.
+
+### Step 6: Generate Analysis Report
 
 Structure your findings as:
 
@@ -268,13 +299,19 @@ gdb-cli stop -s $SESSION
 When debugging core dumps from different machines:
 
 ```bash
-# Set sysroot for library path resolution
+# Set sysroot for library path resolution, and point GDB at the source tree.
+# Do this at load time — attach/target sessions are readonly by default and
+# will reject `set substitute-path` unless started with --allow-write.
 gdb-cli load --binary ./myapp --core ./core \
-  --sysroot /path/to/target/rootfs
+  --sysroot /path/to/target/rootfs \
+  --source-dir /path/to/source
 
-# Source directory mapping
-# Use the Read tool with absolute paths, or:
-gdb-cli exec -s $SESSION "set substitute-path /build /home/user/src"
+# If you already have a running session and need to remap paths on the fly,
+# that requires a writable session:
+#   gdb-cli attach --pid <pid> --allow-write
+#   gdb-cli exec -s $SESSION "set substitute-path /build /home/user/src"
+# For read-only inspection, prefer using the Read tool with the correct
+# absolute path on the host and skipping the remap entirely.
 ```
 
 ## Output Format Guidelines
